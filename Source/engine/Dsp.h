@@ -223,10 +223,10 @@ struct Line
     }
 };
 
-// Leaves anything under -4.5 dBFS alone and never lets the output past -1.1 dBFS
+// Leaves anything under -2.4 dBFS alone and never lets the output past -1.1 dBFS
 inline float softCeiling (float x)
 {
-    constexpr float knee = 0.6f, top = 0.88f;
+    constexpr float knee = 0.76f, top = 0.88f;
     const float a = std::abs (x);
     if (a <= knee) return x;
     const float y = knee + (top - knee) * std::tanh ((a - knee) / (top - knee));

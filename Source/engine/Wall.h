@@ -32,34 +32,35 @@ struct WallCoeffs
     float gGain = 0, gHp = 0, gLp1 = 0, gHp2 = 0, gLp2 = 0;
     float fGain = 0, fGain2 = 0, fHp = 0, fLp1 = 0, fHp2 = 0, fLp2 = 0;
     float tLo = 0, tHi = 0, toneLp = 0, toneHp = 0;
-    Biquad bass, treble, dip, voice, filt[2];
-    float gOut = 1, fOut = 1;
+    Biquad bass, treble, body, voice, filt[2];
+    float gOut = 1, fOut = 1, open = 1;
 
     void set (double sr, const WallSettings& s)
     {
         const double os = sr * 4.0;
-        gHp = onePole (os, s.inputHp); gLp1 = onePole (os, 5600.0); gHp2 = onePole (os, 170.0); gLp2 = onePole (os, 7500.0);
+        gHp = onePole (os, s.inputHp * 1.6); gLp1 = onePole (os, 9500.0); gHp2 = onePole (os, 170.0); gLp2 = onePole (os, 12000.0);
         gGain = s.preGain * (s.lowGain ? 0.16f : 1.0f) * 5.0f * std::pow (45.0f, s.gain);
-        fHp = onePole (os, s.tight ? 210.0 : (double) s.inputHp * 0.55); fLp1 = onePole (os, 4300.0); fHp2 = onePole (os, 65.0); fLp2 = onePole (os, 6000.0);
+        fHp = onePole (os, s.tight ? 210.0 : (double) s.inputHp * 1.3); fLp1 = onePole (os, 7000.0); fHp2 = onePole (os, 90.0); fLp2 = onePole (os, 10000.0);
         fGain = s.preGain * 7.0f * std::pow (45.0f, s.fuzz);
         fGain2 = 3.0f + 4.0f * s.fuzz;
 
         bass.shelf (sr, 130.0, s.bassDb, false);
         treble.shelf (sr, 2600.0, s.trebleDb, true);
-        dip.peak (sr, 480.0, 0.7, -4.0);
+        body.peak (sr, 1100.0, 0.5, 3.0);
 
-        // the passive tone control: a low-pass and a high-pass that leave a dip near 1 kHz between them
+        // the passive tone control: a low-pass and a high-pass that leave a body near 1 kHz between them
         toneLp = onePole (sr, 408.0); toneHp = onePole (sr, 1850.0);
         tLo = (1.0f - s.tone) * 1.5f; tHi = s.tone * 2.0f;
-        static const float voiceDb[3] = { 3.0f, 10.5f, -4.5f };
+        static const float voiceDb[3] = { 5.5f, 11.5f, -3.0f };
         // how loud each voice comes out, measured, so changing voice keeps the level
         static const float voiceTrim[3] = { 1.0f, 0.72f, 1.14f };
         const int v = std::max (0, std::min (2, s.voice));
-        voice.peak (sr, 880.0, 0.65, voiceDb[v]);
+        voice.peak (sr, 1000.0, 0.6, voiceDb[v]);
         filt[0].lowPass (sr, s.filterHz, 0.62); filt[1].copyCoeffs (filt[0]);
+        open = ramp (8000.0f, 11500.0f, s.filterHz);   // open means open: no filter in the way at all
         // less gain clips less, so it comes out quieter: put most of that back
-        gOut = 1.0f + 0.5f * (1.0f - s.gain) * (1.0f - s.gain) + (s.lowGain ? 0.25f : 0.0f);
-        fOut = voiceTrim[v] * (1.0f + 0.15f * (1.0f - s.fuzz)) * dbToGain (s.tone < 0.45f ? -4.8f * (0.45f - s.tone) / 0.45f : 5.5f * (s.tone - 0.45f) / 0.55f) * (s.filterHz < 6000.0f ? 1.0f + 0.35f * (1.0f - s.filterHz / 6000.0f) : 1.0f);
+        gOut = 0.72f + 0.36f * (1.0f - s.gain) * (1.0f - s.gain) + (s.lowGain ? 0.18f : 0.0f);
+        fOut = 0.9f * voiceTrim[v] * (1.0f + 0.15f * (1.0f - s.fuzz)) * dbToGain (s.tone < 0.45f ? -4.8f * (0.45f - s.tone) / 0.45f : 5.5f * (s.tone - 0.45f) / 0.55f) * (s.filterHz < 6000.0f ? 1.0f + 0.35f * (1.0f - s.filterHz / 6000.0f) : 1.0f);
     }
 };
 
@@ -70,12 +71,12 @@ public:
     {
         os.reset(); osF.reset(); c1.reset(); c2.reset(); c3.reset(); c4.reset();
         for (auto& v : z) v = 0;
-        for (auto* b : { &bass, &treble, &dip, &voice, &f1, &f2 }) b->reset();
+        for (auto* b : { &bass, &treble, &body, &voice, &f1, &f2 }) b->reset();
         dcG = dcF = 0;
     }
     void take (const WallCoeffs& k)
     {
-        bass.copyCoeffs (k.bass); treble.copyCoeffs (k.treble); dip.copyCoeffs (k.dip); voice.copyCoeffs (k.voice);
+        bass.copyCoeffs (k.bass); treble.copyCoeffs (k.treble); body.copyCoeffs (k.body); voice.copyCoeffs (k.voice);
         f1.copyCoeffs (k.filt[0]); f2.copyCoeffs (k.filt[1]);
     }
 
@@ -99,7 +100,7 @@ public:
             }
             g = os.down (gv);
             dcG += (g - dcG) * 0.0012f;
-            g = treble.process (bass.process (dip.process (g - dcG))) * k.gOut;
+            g = treble.process (bass.process (body.process (g - dcG))) * k.gOut;
         }
         if (wantF)
         {
@@ -119,7 +120,8 @@ public:
             z[8] += (f - z[8]) * k.toneLp;
             z[9] += (f - z[9]) * k.toneHp;
             f = voice.process (z[8] * k.tLo + (f - z[9]) * k.tHi + 0.25f * (z[9] - z[8]));
-            f = f2.process (f1.process (f)) * k.fOut;
+            const float swept = f2.process (f1.process (f));
+            f = (swept + (f - swept) * k.open) * k.fOut;
         }
     }
 
@@ -127,7 +129,7 @@ private:
     Oversampler4 os, osF;
     Clipper c1, c2, c3, c4;
     std::array<float, 10> z {};
-    Biquad bass, treble, dip, voice, f1, f2;
+    Biquad bass, treble, body, voice, f1, f2;
     float dcG = 0, dcF = 0;
 };
 } // namespace wo

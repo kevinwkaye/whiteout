@@ -46,6 +46,7 @@ class Engine
 public:
     static constexpr int kStep = 32;
     static constexpr int kMaxEvents = 64;
+    static constexpr float kCeiling = 0.72f;
     static constexpr float kWallRms = 0.95f;
 
     EngineUi ui;
@@ -54,7 +55,9 @@ public:
     {
         sr = sampleRate;
         wash.prepare (sr);
+        align = (int) std::lround (4.0 + 2.0 * sr / 48000.0);   // measured: within 10 degrees at 4 kHz
         side.prepare ((int) (0.02 * sr));
+        for (auto* l : { &late, &lateLow, &lateIn }) for (auto& x : *l) x.prepare (32);
         reset();
     }
 
@@ -63,8 +66,9 @@ public:
         for (auto& w : wall) w.reset();
         for (auto& x : xo) x.reset();
         wash.reset(); side.clear();
+        for (auto* l : { &late, &lateLow, &lateIn }) for (auto& x : *l) x.clear();
         climbG.snap (0); climbS = 0; lastClimb = -1; wallPos = 0;
-        env = 0; ref = 0.08f; heard = false; quietFor = 0; gateGain = 0; gateOpen = false;
+        env = 0; ref = 0.08f; holdDown = 1; heard = false; quietFor = 0; gateGain = 0; gateOpen = false;
         onG.snap (1); washG.snap (1); killG.snap (1); orderG.snap (0); started = false; splitG = -1; splitPos = 0;
         wasG = wasF = wasStereo = false; cleared = false;
         g = {}; first = true;
@@ -211,6 +215,7 @@ private:
         activeG = wantG; activeF = wantF;
         sideAt = (int) (0.0117 * sr);
         envK = perStep (1.0 / sr, 0.03);
+        limitIn = perStep (1.0 / sr, 0.0004); limitOut = perStep (1.0 / sr, 0.18);
         splitK = 1.0f / (0.02f * (float) sr);
     }
 
@@ -248,6 +253,11 @@ private:
                 dl = hl * dry + wl * wet * 0.9f; dr = hr * dry + wr * wet * 0.9f;
             }
 
+            // the distortion comes out a hair late, so the clean sound waits for it (about a tenth of a
+            // millisecond). Out of step, the two cancel in the treble while one fades into the other
+            for (size_t c = 0; c < 2; ++c) { late[c].write (c ? dr : dl); lateLow[c].write (c ? loR : loL); lateIn[c].write (c ? xr : xl); }
+            const float cl = late[0].at (align), cr = late[1].at (align);
+
             float al = 0, ar = 0;
             if (activeG || activeF)
             {
@@ -266,19 +276,24 @@ private:
             float yl, yr;
             if (ord > 0.5f)
             {
-                yl = (dl * g.clean + al) * on; yr = (dr * g.clean + ar) * on;
+                yl = (cl * g.clean + al) * on; yr = (cr * g.clean + ar) * on;
                 yl += wl * wet * (1.0f - on); yr += wr * wet * (1.0f - on);   // bypassed, the tail rings on
             }
             else
             {
-                const float ml = hl * g.clean + al, mr = hr * g.clean + ar;
+                const float ml = cl * g.clean + al, mr = cr * g.clean + ar;
                 wash.process (ml * feed, mr * feed, wl, wr);
                 yl = ml * dry * on + wl * wet; yr = mr * dry * on + wr * wet;
             }
             const float lvl = (on * g.out + (1.0f - on)) * kill;
-            yl = (yl * dip + loL * on) * lvl + xl * (1.0f - on);
-            yr = (yr * dip + loR * on) * lvl + xr * (1.0f - on);
-            const float cap = g.cap * on;
+            yl = (yl * dip + lateLow[0].at (align) * on) * lvl + lateIn[0].at (align) * (1.0f - on);
+            yr = (yr * dip + lateLow[1].at (align) * on) * lvl + lateIn[1].at (align) * (1.0f - on);
+            // the wall is held under the ceiling by turning it down smoothly. Clipping it here would
+            // crush the reverb along with everything else
+            const float top = std::max (std::abs (yl), std::abs (yr)), want = top > kCeiling ? kCeiling / top : 1.0f;
+            holdDown += (want - holdDown) * (want < holdDown ? limitIn : limitOut);
+            const float cap = g.cap * on, lim = 1.0f + (holdDown - 1.0f) * cap;
+            yl *= lim; yr *= lim;
             outL[i] = yl + (softCeiling (yl) - yl) * cap; outR[i] = yr + (softCeiling (yr) - yr) * cap;
 
             peakOut = std::max (peakOut, std::abs (outL[i]));
@@ -294,9 +309,12 @@ private:
     Wash wash;
     std::array<Crossover, 2> xo;
     Line side;
+    std::array<Line, 2> late, lateLow, lateIn;
+    int align = 6;
     Glide climbG;
     Fade onG, washG, killG, orderG;
     bool started = false;
+    float holdDown = 1, limitIn = 0.05f, limitOut = 0.0001f;
     Gains g, step;
     std::array<Event, kMaxEvents> events {};
     int nEvents = 0, count = 0, sideAt = 500, scopeAt = 0, scopeSkip = 0;

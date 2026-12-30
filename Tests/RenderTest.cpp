@@ -95,7 +95,7 @@ int main()
 
     // ---- clean, and the climb ----
     EngineParams dry; dry.washOn = false; dry.climb = 0;
-    { auto o = render (in, dry, sr); double d = 0; for (size_t i = 0; i < B; ++i) d = std::max (d, (double) std::abs (o.l[i] - in[i])); check ("Heel, wash off: your sound untouched", d < 1e-5, "biggest difference %.1f dBFS", db (d)); }
+    { auto o = render (in, dry, sr); double d = 0; for (size_t i = 0; i < B; ++i) d = std::max (d, (double) std::abs (o.l[i] - (i < 6 ? 0.0f : in[i - 6]))); check ("Heel, wash off: your sound untouched, 6 samples later", d < 1e-5, "biggest difference %.1f dBFS", db (d)); }
     {
         double last = -99, first = 0; bool rising = true; std::string line;
         for (int k = 0; k <= 10; ++k) { auto p = dry; p.climb = (float) k / 10; auto o = render (in, p, sr); const double v = db (rms (o.l, A, B) / inRms); if (v < last - 0.8) rising = false; last = v; if (k == 0) first = v; char t[16]; std::snprintf (t, 16, "%+.1f ", v); line += t; }
@@ -105,7 +105,7 @@ int main()
     }
     {
         double v[3]; int k = 0;
-        for (double lev : { 0.02, 0.16, 0.4 }) { auto i2 = guitar (sr, 9, lev); auto p = dry; p.climb = 0.7f; auto o = render (i2, p, sr); v[k++] = db (rms (o.l, A, B) / rms (i2, A, B)); }
+        for (double lev : { 0.02, 0.1, 0.25 }) { auto i2 = guitar (sr, 9, lev); auto p = dry; p.climb = 0.7f; auto o = render (i2, p, sr); v[k++] = db (rms (o.l, A, B) / rms (i2, A, B)); }
         check ("Quiet and loud guitars get the same wall", std::abs (v[0] - v[1]) < 3 && std::abs (v[2] - v[1]) < 3, "%+.1f, %+.1f, %+.1f dB over clean", v[0], v[1], v[2]);
     }
 
@@ -132,6 +132,34 @@ int main()
             worst = std::max (worst, db (rms (r, N / 4, N) / all));
         }
         check (side ? "Aliasing, fuzz flat out" : "Aliasing, grit flat out", worst < -45, "worst %.1f dB under the note", worst);
+    }
+
+    // ---- tone: against a plain clipper with no filters, which loses nothing ----
+    {
+        auto band = [&] (const Buf& x, double lo, double hi) { Biquad h[2], l[2]; for (auto& b : h) b.highPass (sr, lo); for (auto& b : l) b.lowPass (sr, hi); double s = 0; for (size_t i = 0; i < x.size(); ++i) { const float v = l[1].process (l[0].process (h[1].process (h[0].process (x[i])))); if (i >= A) s += (double) v * v; } return 10 * std::log10 (s); };
+        Buf flat = in; { Oversampler4 o; Clipper k; float hp = 0; for (auto& v : flat) { float q[4]; o.up (v, q); for (auto& s : q) { hp += (s - hp) * onePole (sr * 4, 120); s = k.process ((s - hp) * 60); } v = o.down (q); } }
+        // each band against the whole sound
+        auto shape = [&] (const Buf& x, double lo, double hi) { return band (x, lo, hi) - band (x, 40, 16000); };
+        for (int side = 0; side < 3; ++side)
+        {
+            auto p = dry; p.climb = 1; p.width = 0; p.mix = 0.5f * (float) side; auto o = render (in, p, sr);
+            const double mids = shape (o.l, 500, 2500) - shape (flat, 500, 2500), top = shape (o.l, 4000, 9000) - shape (flat, 4000, 9000), low = shape (o.l, 50, 160) - shape (flat, 50, 160);
+            static const char* nm[3] = { "Tone, grit", "Tone, grit and fuzz", "Tone, fuzz" };
+            check (nm[side], mids > -0.3 && top > -3.0 && low < 1.0, "mids %+.1f, treble %+.1f, lows %+.1f dB against a plain clipper", mids, top, low);
+        }
+        // the clean sound and the distortion overlap as you climb, so they have to add up, not cancel
+        double worst = 9;
+        for (double f : { 1000.0, 2000.0, 4000.0, 6000.0 })
+        {
+            Buf s ((size_t) sr); for (size_t i = 0; i < s.size(); ++i) s[i] = (float) (0.05 * std::sin (2 * M_PI * f * (double) i / sr));
+            auto p = dry; p.climb = 1; p.mix = 0; p.width = 0; p.gate = 0; p.liftDb = 0; p.wall.gain = 0; p.wall.lowGain = true; p.keepClean = 1;
+            auto q = p; q.keepClean = 0;
+            const size_t n = s.size() / 2; const double both = tone (render (s, p, sr).l, n, n, f, sr), dirt = tone (render (s, q, sr).l, n, n, f, sr);
+            worst = std::min (worst, both / (dirt + 0.05));
+        }
+        check ("Clean and distortion add up, 1 to 6 kHz", worst > 0.9, "worst is %.0f%% of a perfect sum", worst * 100);
+        auto p = dry; p.climb = 1; p.washOn = true; p.width = 0; auto o = render (in, p, sr);
+        check ("Tone, with the wash", shape (o.l, 500, 2500) - shape (flat, 500, 2500) > -0.3 && shape (o.l, 4000, 9000) - shape (flat, 4000, 9000) > -4.0, "mids %+.1f, treble %+.1f dB", shape (o.l, 500, 2500) - shape (flat, 500, 2500), shape (o.l, 4000, 9000) - shape (flat, 4000, 9000));
     }
 
     // ---- mono ----

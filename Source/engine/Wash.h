@@ -89,7 +89,7 @@ public:
         const float per = 1.0f / (float) step;
 
         const float secs = washSeconds (modeNow, s.decay);
-        const float cut = 1300.0f * std::pow (9.0f, s.warmth);
+        const float cut = 2800.0f * std::pow (5.5f, s.warmth);
         const float dk = s.freeze ? 1.0f : onePole (sr, cut);
         dampStep = (dk - dampK) * perStep (dt, 0.03) * per;
         for (int i = 0; i < N; ++i)
